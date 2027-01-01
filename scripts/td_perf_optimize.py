@@ -670,9 +670,13 @@ def optimize_project(
                 if not under and not any(k in t for k in keys_ext):
                     continue
                 if _pval(o, "file") not in (None, ""):
-                    result["code_patches"].append({"path": p, "skipped": "file-bound"})
-                    for c in under:
-                        patch_failed_comps.add(c)
+                    relevant = any(k in t for k in keys_ext)
+                    result["code_patches"].append({
+                        "path": p, "skipped": "file-bound", "relevant_key": relevant,
+                    })
+                    if relevant:
+                        for c in under:
+                            patch_failed_comps.add(c)
                     continue
                 if "_tdperf_fetch" in t:
                     result["code_patches"].append({"path": p, "skipped": "already-patched"})
