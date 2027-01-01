@@ -43,6 +43,39 @@ separate tracks:
    VM CPU/RAM/display adapter, and the root-build list. Never reuse an older build's hashes, sizes
    or timings as current facts.
 
+## Externalization ladder (size/structure)
+
+Apply the ladder in order; each rung is independent, measured on its own candidate, and must be
+verified by hash/restore before keeping. Exact script defaults are in
+`scripts/td_perf_optimize.py` and the runbook.
+
+1. **Large embedded text DATs** (`min_text_bytes`, default 1,000,000; skip `/project1/tdmcp` and
+   already file-bound DATs): exact text → `code/embedded_text/<name>.txt`, set
+   `file`, `syncfile=off`, `loadonstart=on`, clear inline text. Inline text must be empty at
+   save time or the `.toe` does not shrink.
+2. **Embedded GLSL shader DATs** (`shader_min_bytes`, default 50,000; language `glsl*` only):
+   exact source → `code/embedded_shaders/<name>.glsl`, same `file` + `syncfile=off` +
+   `loadonstart=on`, inline cleared. This is **source externalization only**: it removes bytes
+   from the `.toe` and does **not** defer or shorten TouchDesigner shader compilation. See
+   `guides/SHADER_STORAGE.md`.
+3. **COMP storage blobs** (`storage_min_bytes`, default 100,000; bytes or lists of bytes):
+   write unique files to `code/embedded_assets/` plus one `manifest.json` keyed by
+   `<comp path>|<key>`; remove each storage key and verify it is absent; then inject the generated
+   `_tdperf_fetch` fallback helper into DATs under the affected components (or naming an
+   externalized key) and rewrite their `parent().fetch(...)` calls (compile-checked, preserve
+   defaults/list semantics/ancestor search). Order matters: patch callers **before** removing the
+   keys; skip file-bound DATs unless they reference an externalized key; guard against manifest
+   conflicts.
+4. **Reference-checked backup-key pruning** (`prune_backup_regex` / `--prune-backups`, default
+   `^(before_|watch_before_|preDifficulty$|.*_backup$)`): remove a storage key only when its
+   name appears in no DAT text corpus. Legacy `--prune-regex` is reference-checked too. Never
+   prune `/project1/tdmcp` infrastructure or user/runtime state.
+
+Verified reference run (blob_dobbs 12.15.1093, skill @ 2c93403): 5 text DATs (31,008,963 B) +
+2 GLSL DATs (452,080 B) + 6 storage blobs (28,127,551 B) + 11 backup keys (558,308 B) turned
+69,023,244 B into 15,024,826 B (−78.2%, gate ≤62,120,919 B); text restored 5/5, shaders 2/2,
+live fetch returned the exact 4,416,184 B blob for `playa_blobflix_v1`.
+
 ## Size/structure workflow (scripts)
 
 1. **Record the baseline.** Verify the `.toe` bytes/SHA-256, the upstream commit and the project
@@ -80,6 +113,21 @@ separate tracks:
    `storage_externalized`, `code_patches` and `pruned_backup_keys`, then cold-load the candidate
    on the same VM (two runs where practical) and run the project's smoke matrix. Cold load must
    follow the readiness rule in the startup workflow.
+   - **Hash/restore:** after `optimize_project`, confirm every `externalized[].restored` is true
+     with matching sha16 (the script pulses `loadonstartpulse`), every storage `removed` is true,
+     and a live `_tdperf_fetch` call returns the exact original bytes/list.
+   - **Companion files:** the candidate `.toe` requires its external files at project-relative
+     paths (`code/embedded_text/`, `code/embedded_shaders/`, `code/embedded_assets/` including
+     `manifest.json`). Missing a file yields an empty DAT or the caller default; never split the
+     candidate from its tree. Keep files beside the candidate on the branch and verify their
+     hashes after copying.
+   - **Candidate cold-load sanity:** check `project_info`/bound DAT hashes and `get_errors` on
+     the candidate cold load; compare error categories with the baseline using one fixed method.
+     Categorize missing-file vs module-compilation vs other; record new non-regression findings
+     separately (e.g. build-1093 candidate: 57 items = 48 errors + 8 warnings; 0 on the target
+     Stillpoint subtree; 8 `container_new_year_2027` module-compilation errors from
+     `code/NewYear2027/scene.py` `No module named 'event'` recorded as a candidate cold-load
+     finding, not hidden).
 6. **Report.** Write a sanitized report to the target repository `docs/` folder: each optimization
    step, what changed, before/after sizes, hashes, checks and open caveats. On a mirror branch,
    include the optimized `.toe` and external files so the branch is self-contained.
@@ -102,6 +150,12 @@ readiness separately. Run two cold loads per variant on the same VM settings.
    file and hash; if the bound file is not one of the stubbed files, the test is invalid. The stub copy is a
    **probe only**: expect black/missing shader output and related preview errors; never use it for captures or as a
    candidate.
+   **Measured evidence:** builds 1078/1086 stub copies reached ready in ~1–3 min versus ~61–66 min
+   untouched; build 1093 baseline first HTTP 200 at +59 min 29 s and stable readiness +60 min 14 s
+   (port bound at +1 min 00 s, HTTP 000 while compiling). The optimized build-1093 candidate
+   (source and storage externalized, −78.2%) still took +62 min 24 s to first 200 and +64 min 44 s
+   to stable readiness on its first cold load: **expect ~1 h cold loads and do not mistake port
+   bind or one 200 for readiness.** Shader source externalization did not defer compilation.
 3. **Find which operator pays the compile cost.** Several operators can reuse the same shader
    text (main render, preview, broadcast). Restore the full shader for one operator at a time and
    record its cook time.
@@ -149,7 +203,8 @@ readiness separately. Run two cold loads per variant on the same VM settings.
   before every experiment), plus its `upstream/BASELINE.json`.
 - Setup and auth: `guides/TDMCP_SETUP.md` (TouchDesigner-MCP `.tox` + server) and
   `guides/TDMCP_OAUTH.md` (OAuth-protected `/mcp` endpoint).
-- Procedures: `guides/RUNBOOK.md` (size/structure) and `guides/STARTUP_COLD_LOAD.md`
+- Procedures: `guides/RUNBOOK.md` (size/structure), `guides/SHADER_STORAGE.md` (separate shader
+  storage/loading, verified vs suggested compile-time options) and `guides/STARTUP_COLD_LOAD.md`
   (startup/cold-load).
 - The scripts cover the size/structure mechanics; the startup probes are manual per the guide
   (guest-agent sampling, disposable copies, MCP HTTP probes). No script performs a cold load or
@@ -160,7 +215,7 @@ readiness separately. Run two cold loads per variant on the same VM settings.
 | File | Runs in | Purpose |
 | --- | --- | --- |
 | `scripts/td_perf_analyze.py` | TouchDesigner Python | Read-only inventory of embedded DATs, candidates, COMP storage |
-| `scripts/td_perf_optimize.py` | TouchDesigner Python | Externalize large text DATs + save candidate + hash checks |
+| `scripts/td_perf_optimize.py` | TouchDesigner Python | Externalize text DATs, GLSL shader DATs and COMP storage blobs, patch fetch callers, prune reference-checked backup keys + save candidate + hash checks |
 | `scripts/toe_inventory.py` | host Python | Offline `toeexpand` directory inventory |
 | `scripts/td_perf_client.py` | host Python | TDMCP OAuth + JSON-RPC client (`tools/list`, `tools/call`, `execute_code`) |
 | `scripts/td_perf_vm_pipeline.py` | host Python + QEMU guest agent | Copy scripts into a Windows VM and run them through TDMCP |

@@ -17,7 +17,8 @@ SHA-256.
    TouchDesigner/TDMCP versions and VM CPU/RAM/display adapter.
 3. Verify the guest checkout is at the same commit and the `.toe` hash matches.
 4. Load the project in TouchDesigner (leave the source `.toe` untouched).
-   - Expect a long cold load if a large GLSL shader compiles (~30–60 min on this VM);
+   - Expect a long cold load if a large GLSL shader compiles (~60 min on this VM; measured
+     builds 1078/1086/1093: first HTTP 200 at +59–66 min, after the port binds at ~+1 min);
      port 13316 may bind early and a single HTTP 200 can occur mid-compile.
    - **Readiness = repeated HTTP 200s at least 60 s apart** (four consecutive 15 s samples).
    - While the project runs, CPU keeps climbing (~12 FPS software GL). CPU-settle is not a load signal.
@@ -87,6 +88,11 @@ Use `--dry-run` (pipeline) or `dry_run=True` to preview storage/patch/prune plan
 writes, no removals and no save. The loaded session is mutated in place; run on a disposable
 project copy if a clean restore matters.
 
+The ladder order (text → GLSL shader source → storage blobs + fallback patches → reference-checked
+backup keys) is described in [SKILL.md](../SKILL.md#externalization-ladder-sizestructure). Shader
+source externalization is **size-only**; see [SHADER_STORAGE.md](SHADER_STORAGE.md) for the
+verified technique and the compile-time options that remain unverified.
+
 Run `python3 tests/test_optimize_offline.py` for the offline pipeline test.
 
 Review the returned JSON: `saved.bytes`, `saved.sha256`, `saved.delta_bytes`,
@@ -107,6 +113,15 @@ Never prune `/project1/tdmcp` infrastructure or user/runtime state.
 ## 4. Verify
 
 - Size gate: candidate <= 90% of baseline bytes (at least 10% smaller).
+- Hash/restore: every `externalized[].restored` true with matching sha16 after
+  `loadonstartpulse` (build-1093 reference: text 5/5, shaders 2/2); every storage
+  `removed` true and a live `_tdperf_fetch` call returns the exact original bytes/list
+  (build-1093: `fetch('playa_blobflix_v1')` → None, fallback → exact 4,416,184 B).
+- Companion files: the candidate `.toe` **must stay with the repository tree** and its
+  project-relative files (`code/embedded_text/`, `code/embedded_shaders/`,
+  `code/embedded_assets/` + `manifest.json`). If a file or the manifest is missing, the DAT
+  loads empty or the fetch falls back to the caller default. Verify file hashes after every copy
+  to a fresh folder/VM.
 - `toeexpand` the candidate (on a copy) and confirm externalized `.text` files are stubs
   (references) and the external files exist at the relative paths.
 - Cold-load the candidate at least twice on the same VM; record launch, nodes complete,
@@ -115,6 +130,19 @@ Never prune `/project1/tdmcp` infrastructure or user/runtime state.
   60 s apart); a bound port or one 200 is not ready. Follow
   [STARTUP_COLD_LOAD.md](STARTUP_COLD_LOAD.md) for the cold-load procedure.
 - Run the project smoke matrix; revert on any regression.
+
+### Error reconciliation on candidate cold load
+
+- Use one fixed `get_errors` method and compare **categories**: missing-file, module
+  compilation, expression/type errors, warnings. Counts from earlier sessions are not
+  like-for-like (blob_dobbs baseline/diagnostic passes reported 51, 53, 59 and 57 items across
+  methods/builds).
+- Reference candidate cold load (build-1093 optimized, first run): 57 items = 48 with error text
+  + 8 warnings; 37 missing-file, 8 module-compilation, 1 TypeError, 1 tdError, 1 other;
+  0 items in the target Stillpoint subtree. The 8 `/project1/container_new_year_2027`
+  `No module named 'event'` errors from `code/NewYear2027/scene.py` were a new
+  candidate-cold-load finding and were recorded, not hidden.
+- Do not hide errors by editing runtime state or deleting references without owner approval.
 
 ## 5. Branch + report
 
@@ -156,3 +184,14 @@ cheaper to compile. The stub copy is a probe only — never a candidate or captu
   `dat.text = ""` immediately before `project.save(...)` and reload after.
 - **Text mismatch after reload**: check `syncfile`/`loadonstart` parameters and the
   relative file path resolves from the project folder.
+- **Optimized candidate loads with empty text/shader DAT or default blobs**: companion files are
+  missing/renamed relative to the `.toe`; restore the full project tree (positions relative to
+  `project.folder`) and re-check hashes.
+- **Shader externalization did not change startup**: expected — it only removes source bytes from
+  the `.toe`; TouchDesigner still compiles the shader when the op cooks. Use the startup guide.
+- **`syncfile on` overwrote or can overwrite the external file**: the optimizer sets
+  `syncfile=off` deliberately; do not leave a session writing DAT text back to the canonical
+  file. Re-verify hashes after any live edit.
+- **Storage fallback returns caller default**: check manifest key `<comp path>|<key>`, the
+  removed key is absent, and the caller was patched **before** key removal; the helper checks
+  storage first, then the manifest/files, preserving args/default/search semantics.

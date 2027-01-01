@@ -4,8 +4,9 @@ Agentic skill for programmatic TouchDesigner project performance work, in two se
 
 | Track | Method | Start here |
 | --- | --- | --- |
-| **Size / structure** | Scripted: analyze → externalize large embedded DAT text → save a candidate `.toe` → verify → report | [guides/RUNBOOK.md](guides/RUNBOOK.md) |
+| **Size / structure** | Scripted: analyze → externalize text DATs, GLSL shader source, COMP storage blobs with fallback patches, prune reference-checked backup keys → save → verify/restore → report | [guides/RUNBOOK.md](guides/RUNBOOK.md) |
 | **Startup / cold-load** | Manual procedure: baseline refresh, guest-agent observation, stub-shader cold-load probe, operator attribution, compile-cost reduction | [guides/STARTUP_COLD_LOAD.md](guides/STARTUP_COLD_LOAD.md) |
+| **Shader storage / loading** | How to store GLSL source separately and load it into the project; what it does and does not fix for compile time | [guides/SHADER_STORAGE.md](guides/SHADER_STORAGE.md) |
 
 Size and startup are different problems: never claim startup gains from size reduction without a
 cold-load measurement.
@@ -201,6 +202,7 @@ python scripts/td_perf_report.py --analyze analyze.json --optimize optimize.json
 - `scripts/td_perf_report.py` — Markdown report builder from the JSON results.
 - `tests/test_optimize_offline.py` — offline test of the optimization pipeline (fake TD ops).
 - [guides/RUNBOOK.md](guides/RUNBOOK.md) — size/structure workflow on a Windows VM.
+- [guides/SHADER_STORAGE.md](guides/SHADER_STORAGE.md) — shader source storage/loading, verified vs suggested compile-time options.
 - [guides/STARTUP_COLD_LOAD.md](guides/STARTUP_COLD_LOAD.md) — startup/cold-load workflow.
 - [guides/TDMCP_SETUP.md](guides/TDMCP_SETUP.md) — TouchDesigner-MCP download and `.tox` install.
 - [guides/TDMCP_OAUTH.md](guides/TDMCP_OAUTH.md) — OAuth flow for an OAuth-protected MCP endpoint.

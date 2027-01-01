@@ -28,6 +28,37 @@ measurement. Size and startup are separate tracks; one experiment at a time.
 shader family stubbed reached HTTP 200 / readiness in about 1–3 minutes, while untouched copies
 took roughly 61–66 minutes to reach the same endpoint.
 
+Measured on 2027-01-01 (TD 2025.33550, Windows VM, 4 vCPU / 16 GiB):
+
+| Build / variant | Shaders | Port bound | First HTTP 200 | Stable readiness |
+| --- | --- | ---: | ---: | ---: |
+| 1078 baseline | original | — | — | 65 min 55 s (stub 2 min 55 s / 3 min 08 s) |
+| 1086 baseline | original | +29 min 06 s | +61 min 14 s | — (stub +1 min 03 s) |
+| 1093 source (69,023,244 B) | original | +1 min 00 s | +59 min 29 s | +60 min 14 s |
+| 1093 optimized candidate (15,024,826 B, −78.2%) | original (source externalized) | before +36 s | +62 min 24 s | +64 min 44 s |
+
+Takeaways:
+
+- **Patience with ~1 h cold loads.** A cold load can take about an hour after the port binds;
+  port bind at ~+1 min and single HTTP 200s mid-compile are not readiness. Use one probe at a time
+  with at least 300 s timeout.
+- **Size work does not cut startup.** Externalizing text, shader source and storage (−78.2% on
+  build 1093) left the cold load on the same ~1 h shader-compile track.
+- **Candidate cold-load sanity.** Before starting a long candidate evaluation, verify identity and
+  the full companion tree: candidate bytes/SHA-256, guest HEAD, and SHA-256 of every external file
+  (build-1093 candidate: 17 companion files — 5 text, 2 shader, 10 PNG assets + `manifest.json`).
+  The candidate must stay at project-relative paths in the repo tree; a missing file yields an
+  empty DAT or the caller default.
+- **Error reconciliation.** Run one fixed `get_errors` call and compare categories against the
+  baseline. Build-1093 optimized candidate first cold load: 57 items (48 error text, 8 warnings;
+  37 missing-file, 8 module-compilation from `/project1/container_new_year_2027`
+  `No module named 'event'` via `code/NewYear2027/scene.py` line 5, 1 TypeError, 1 tdError,
+  1 other); target Stillpoint subtree 0 items. Record new non-target findings as observations;
+  do not claim parity from a single run.
+(Earlier builds 1078/1086 similarly hit ready in 1–3 min with the bound `video_car_lights*.glsl`
+files wrapped in `#if 0` plus a stub `main()`: build 1078 2 min 55 s / 3 min 08 s vs 65 min 55 s;
+build 1086 1 min 03 s vs 61 min 14 s.)
+
 ## Readiness definition
 
 - MCP/TDMCP **ready** = repeated HTTP 200s at least 60 s apart, or `project_info` answering
