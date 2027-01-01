@@ -66,20 +66,26 @@ python scripts/td_perf_vm_pipeline.py --token-file token.txt --mode optimize \
 
 The in-TD script:
 
-1. picks DATs with inline text >= threshold, no file binding, not under `/project1/tdmcp`
-   (default languages: `text`);
-2. writes each DAT's exact text to `<project folder>/code/embedded_text/<name>.txt`;
-3. sets `file=<relative>`, `syncfile=off`, `loadonstart=on`, clears inline text;
-4. saves to the new path (refuses to overwrite the source `.toe`);
-5. pulses `loadonstartpulse` and verifies the live text hash matches the original;
-6. externalizes embedded shader DATs >= `shader_min_bytes` to `code/embedded_shaders/` with
-   `file`, `syncfile=on`, `loadonstart=off` (lazy load) and cleared inline text;
-7. externalizes large COMP storage blobs (bytes or lists of bytes) >= `storage_min_bytes` to
-   `code/embedded_assets/` with a JSON sidecar per key, removes the storage key, and prepends a
-   generated `_tdperf_fetch` fallback helper to DATs under the affected components, rewriting
-   their `parent().fetch(...)` calls (compile-checked);
-8. with `--prune-backups`, removes storage keys matching the default backup regex only when the
-   key name does not appear in any DAT text.
+1. counts plain/text DATs with inline UTF-8 text >= `min_text_bytes` and GLSL-language DATs
+   >= `shader_min_bytes` (file-bound and excluded paths skipped);
+2. externalizes large COMP storage blobs (bytes or lists of bytes) >= `storage_min_bytes` to
+   `code/embedded_assets/` with one `manifest.json` keyed by `<comp path>|<key>`, removes each
+   verified storage key, and prepends a generated `_tdperf_fetch` fallback helper to DATs under
+   the affected components (or naming an externalized key), rewriting their `parent().fetch(...)`
+   calls (compile-checked);
+3. writes each text DAT's exact text to `<project folder>/code/embedded_text/<name>.txt` and sets
+   `file`, `syncfile=off`, `loadonstart=on`, clears inline text;
+4. does the same for GLSL shader DATs into `code/embedded_shaders/` (externalization only — it
+   does not defer shader compilation, which still happens when the op cooks);
+5. with `--prune-backups`, removes storage keys matching the default backup regex only when the
+   key name does not appear in any DAT text; legacy `--prune-regex` is now reference-checked too;
+6. saves to the new path (must be inside the loaded project folder; refuses to overwrite the
+   source `.toe`; verifies `project.save` returned true and the file changed);
+7. pulses `loadonstartpulse` and verifies live text/shader hashes match the originals.
+
+Use `--dry-run` (pipeline) or `dry_run=True` to preview storage/patch/prune plans with no
+writes, no removals and no save. The loaded session is mutated in place; run on a disposable
+project copy if a clean restore matters.
 
 Run `python3 tests/test_optimize_offline.py` for the offline pipeline test.
 

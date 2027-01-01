@@ -151,10 +151,9 @@ def run():
         exec(compile(src, "td_perf_optimize.py", "exec"), mod)
         mod["op"] = op_fn
         mod["project"] = proj
-        res = mod["optimize_project"](
-            save_path=os.path.join(tmp, "candidate.toe"),
-            min_text_bytes=1000000,
-            map_bytes=100000,
+        dry = mod["optimize_project"](
+            save_path=os.path.join(tmp, "dry.toe"),
+            min_text_bytes=1000000, map_bytes=100000, dry_run=True,
             prune_backup_regex=r"^(before_|watch_before_|preDifficulty$|.*_backup$)",
         )
         errors = []
@@ -162,6 +161,17 @@ def run():
         def check(cond, msg):
             if not cond:
                 errors.append(msg)
+
+        check(len(dry.get("storage_candidates", [])) == 3, "dry-run lists 3 storage blobs")
+        check(len(dry.get("backup_prune_preview", [])) == 3, "dry-run lists 3 backup keys")
+        check(dry.get("saved") is None, "dry-run does not save")
+
+        res = mod["optimize_project"](
+            save_path=os.path.join(tmp, "candidate.toe"),
+            min_text_bytes=1000000,
+            map_bytes=100000,
+            prune_backup_regex=r"^(before_|watch_before_|preDifficulty$|.*_backup$)",
+        )
 
         # text externalization
         check(len(res["externalized"]) == 1, "one text DAT externalized")
@@ -174,10 +184,11 @@ def run():
         # shaders
         check(len(res["shaders_externalized"]) == 1, "one shader externalized")
         s = res["shaders_externalized"][0]
-        check(s.get("lazy") is True, "shader marked lazy")
+        check(s.get("mode") == "file+syncfile_off+loadonstart_on", "shader mode recorded")
         sh = ops["/project1/shaders/myshader"]
-        check(sh.par.syncfile is True and sh.par.loadonstart is False, "shader file params lazy")
-        check(sh.text == "", "shader inline text cleared")
+        check(sh.par.syncfile is False and sh.par.loadonstart is True, "shader file params")
+        check(s.get("restored") is True, "shader text restored after pulse")
+        check(sh.text.startswith("#version"), "shader text back in DAT")
         check(os.path.exists(os.path.join(tmp, s["file"])), "shader file exists")
         check(open(os.path.join(tmp, s["file"]), encoding="utf-8").read()[:9] == "#version ", "shader content ok")
 
@@ -187,10 +198,11 @@ def run():
         check(st.get("artwork_blob", {}).get("removed") is True, "undernet blob removed")
         check(st.get("gallery_photos", {}).get("removed") is True, "list blob removed")
         check("poster_blob" not in ops["/project1/comp_alpha"].storage, "storage key gone")
-        side = os.path.join(tmp, st["poster_blob"]["sidecar"])
+        side = os.path.join(tmp, st["poster_blob"]["manifest"])
         meta = json.load(open(side))
-        check(meta.get("kind") == "bytes", "sidecar bytes kind")
-        check(os.path.getsize(os.path.join(tmp, meta["file"])) == len(data["png1"]), "blob size matches")
+        ent = meta["entries"]["/project1/comp_alpha|poster_blob"]
+        check(ent.get("kind") == "bytes", "manifest bytes kind")
+        check(os.path.getsize(os.path.join(tmp, ent["files"][0])) == len(data["png1"]), "blob size matches")
 
         # code patches
         cps = {r["path"]: r for r in res["code_patches"]}
@@ -217,12 +229,16 @@ def run():
         check("referenced_backup" in ops["/project1/comp_alpha"].storage, "referenced key kept")
 
         check(res["saved"] and res["saved"].get("bytes"), "candidate saved")
+        check(res["saved"].get("verified_changed") is True, "candidate changed on disk")
+        outside = os.path.join(os.path.dirname(tmp), "outside_dir", "x.toe")
+        bad = mod["optimize_project"](save_path=outside, min_text_bytes=1000000, map_bytes=100000)
+        check("error" in bad and "inside the loaded project folder" in bad["error"], "outside save path refused")
 
         if errors:
             print("FAIL:", errors)
             print(json.dumps(res, indent=1)[:2000])
             return 1
-        print("PASS: text, shader lazy, storage blobs (bytes+list), code patches, fallback, backup prune")
+        print("PASS: dry-run, text, shader externalization, storage blobs (bytes+list), code patches, fallback, backup prune, save-path guard")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

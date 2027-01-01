@@ -8,28 +8,33 @@ Run inside TouchDesigner's Python (Textport / DAT) or through MCP execute_code:
         min_text_bytes=1000000,
     ), indent=1))
 
-Everything is saved to a NEW file; the source .toe is never overwritten.
+Everything is saved to a NEW .toe inside the loaded project's folder; the
+source .toe is never overwritten. The loaded session is mutated (text cleared,
+storage keys removed, DAT code patched); use a disposable project copy when a
+clean session restore matters. Every change is recorded in the JSON summary
+(sizes/hashes/paths only, no raw text).
 
-Steps (each one is recorded in the JSON summary, with hashes/sizes only):
-  1. Text DATs: embedded DAT text >= min_text_bytes (no file binding, not
+Steps (all configurable, all recorded):
+  1. Storage blobs: large COMP storage bytes / lists-of-bytes >= storage_min_bytes
+     are written to <project>/<external_assets_dir>/ and listed in a single
+     manifest.json keyed by "<comp path>|<key>". The key is then removed
+     (op.unstore with verification). DATs that call parent().fetch(...) in the
+     affected components (or that mention an externalized key) get a generated
+     _tdperf_fetch helper prepended and their fetch calls rewritten, preserving
+     positional/keyword args; the new text is compile-checked first.
+  2. Text DATs: embedded text DAT text >= min_text_bytes (no file binding, not
      excluded) is written to <project>/<external_dir>/<name>.txt, then
      file=<relative>, syncfile=off, loadonstart=on and inline text cleared.
-  2. GLSL shaders: embedded shader DATs >= shader_min_bytes (language glsl or
-     shader-like text) are written to <project>/<shaders_dir>/<name>.glsl and
-     bound with file=<relative>, syncfile=on, loadonstart=off (lazy: the text
-     is read from disk when the DAT is needed, not embedded in the .toe).
-  3. Storage blobs: large COMP storage values (bytes, or lists of bytes) >=
-     storage_min_bytes are written to <project>/<external_assets_dir>/ with a
-     per-key sidecar JSON; the storage key is removed. DATs under those
-     components that call parent().fetch(...) get a generated fallback helper
-     `_tdperf_fetch` prepended and their calls rewritten, so they read the
-     sidecar/files when the storage key is absent.
-  4. Backup keys: storage keys matching prune_backup_regex are removed only if
-     the key name does not appear in any DAT text (reference check).
-  5. Save the candidate, pulse loadonstartpulse on externalized text DATs and
-     verify live text hashes match the originals.
-
-No raw text is returned in the summary.
+  3. Shader DATs: embedded GLSL DATs (language glsl*) >= shader_min_bytes use the
+     same file + syncfile=off + loadonstart=on mechanism (inline cleared), so the
+     .toe stops embedding the source. This is externalization, not deferred
+     compilation: TouchDesigner still loads/compiles the shader when its op cooks.
+  4. Backup keys (optional prune_backup_regex): storage keys matching the regex
+     are removed only when the key name appears in no DAT text (reference check
+     against the pre-edit corpus), with removal verification.
+  5. Save the candidate (project.save return value checked), then pulse
+     loadonstartpulse on all externalized text/shader DATs and verify live text
+     hashes against the originals.
 """
 
 import hashlib
@@ -73,23 +78,28 @@ def _children(o):
 
 def _iter_ops(root):
     stack = [root]
+    n = 0
     while stack:
         o = stack.pop()
+        n += 1
+        if n > 200000:
+            break
         yield o
         for c in _children(o):
             stack.append(c)
 
 
-def _sha16_text(text):
-    if isinstance(text, bytes):
-        data = text
-    else:
-        data = str(text).encode("utf-8", "replace")
+def _sha16_bytes(data):
+    if isinstance(data, str):
+        data = data.encode("utf-8", "replace")
     return hashlib.sha256(data).hexdigest()[:16]
 
 
-def _sha256_bytes(data):
-    return hashlib.sha256(data).hexdigest()
+def _text_bytes(text):
+    try:
+        return len(text.encode("utf-8", "replace")) if isinstance(text, str) else len(text or b"")
+    except Exception:
+        return 0
 
 
 def _sha256_file(path):
@@ -98,6 +108,18 @@ def _sha256_file(path):
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _under(path, prefix):
+    p = (path or "").rstrip("/")
+    q = (prefix or "").rstrip("/")
+    if not q:
+        return False
+    return p == q or p.startswith(q + "/")
+
+
+def _excluded(path, prefixes):
+    return any(_under(path, x) for x in prefixes)
 
 
 def _current_toe_path():
@@ -113,8 +135,12 @@ def _current_toe_path():
     return ""
 
 
+def _safe_base(name):
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", (name or "item")).strip("._") or "item"
+
+
 def _safe_name(op_name, used, ext):
-    base = re.sub(r"[^A-Za-z0-9_.-]+", "_", (op_name or "item")).strip("._") or "item"
+    base = _safe_base(op_name)
     name = base + ext
     i = 2
     while name in used:
@@ -122,6 +148,30 @@ def _safe_name(op_name, used, ext):
         i += 1
     used.add(name)
     return name
+
+
+def _asset_name(assets_root, base, ext, data, used):
+    i = 1
+    cand = base + ext
+    while True:
+        if cand in used:
+            cand = f"{base}_{i}{ext}"
+            i += 1
+            continue
+        p = os.path.join(assets_root, cand)
+        if os.path.exists(p):
+            try:
+                with open(p, "rb") as f:
+                    if f.read() == data:
+                        used.add(cand)
+                        return cand
+            except Exception:
+                pass
+            cand = f"{base}_{i}{ext}"
+            i += 1
+            continue
+        used.add(cand)
+        return cand
 
 
 def _bytes_ext(b):
@@ -134,40 +184,147 @@ def _bytes_ext(b):
     return ".bin"
 
 
-def _looks_like_shader(text, lang):
-    if str(lang or "").lower() == "glsl":
-        return True
-    if not isinstance(text, str):
+def _lang(o):
+    return str(_pval(o, "language") or "").lower()
+
+
+def _is_glsl_lang(lang):
+    return lang in ("glsl", "glslv", "glslf", "glslcompute", "glslmat")
+
+
+def _is_text_lang(lang, allowed):
+    if _is_glsl_lang(lang):
         return False
-    head = text[:4000]
-    return ("void main" in head and ("fragColor" in head or "gl_FragColor" in head or "gl_Position" in head))
+    return lang in {"text", "plain", "input", ""} or lang in allowed
 
 
 def _storage_helper_code(assets_dir_rel):
+    # The helper accepts the same positional/keyword args as COMP.fetch and
+    # passes them to the real fetch first; if the storage key is absent it looks
+    # up the single manifest (comp path + key), walking ancestors if search=True.
     return (
         "# td-perf-skill: generated storage fallback loader for externalized blobs\n"
-        "def _tdperf_fetch(key, default=None, search=False):\n"
+        "def _tdperf_fetch(key, *args, **kw):\n"
         "    try:\n"
-        "        v = parent().fetch(key, None, search=False)\n"
+        "        v = parent().fetch(key, *args, **kw)\n"
         "        if v is not None:\n"
         "            return v\n"
         "    except Exception:\n"
         "        pass\n"
+        "    default = args[0] if args else kw.get('default', None)\n"
+        "    search = args[1] if len(args) > 1 else kw.get('search', True)\n"
         "    try:\n"
         "        import json as _json\n"
         "        from pathlib import Path as _Path\n"
-        "        _base = _Path(project.folder) / " + repr(assets_dir_rel) + "\n"
-        "        _mf = _base / (str(parent().name) + '__' + str(key) + '.json')\n"
+        "        _mf = _Path(project.folder) / " + repr(assets_dir_rel) + " / 'manifest.json'\n"
         "        if _mf.exists():\n"
-        "            _meta = _json.loads(_mf.read_text(encoding='utf-8'))\n"
-        "            if _meta.get('kind') == 'list':\n"
-        "                return [(_Path(project.folder) / f).read_bytes() for f in _meta.get('files', [])]\n"
-        "            if _meta.get('kind') == 'bytes':\n"
-        "                return (_Path(project.folder) / _meta['file']).read_bytes()\n"
+        "            _entries = _json.loads(_mf.read_text(encoding='utf-8')).get('entries', {})\n"
+        "            _c = parent()\n"
+        "            _tries = 0\n"
+        "            while _c is not None and _tries < 32:\n"
+        "                _e = _entries.get(str(_c.path) + '|' + str(key))\n"
+        "                if _e:\n"
+        "                    if _e.get('kind') == 'list':\n"
+        "                        return [(_Path(project.folder) / f).read_bytes() for f in _e.get('files', [])]\n"
+        "                    if _e.get('kind') == 'bytes' and _e.get('files'):\n"
+        "                        return (_Path(project.folder) / _e['files'][0]).read_bytes()\n"
+        "                if not search:\n"
+        "                    break\n"
+        "                try:\n"
+        "                    _c = _c.parent()\n"
+        "                except Exception:\n"
+        "                    _c = None\n"
+        "                _tries += 1\n"
         "    except Exception:\n"
         "        pass\n"
         "    return default\n\n"
     )
+
+
+def _storage_size(v):
+    if isinstance(v, (bytes, bytearray, str)):
+        return len(v)
+    if isinstance(v, (list, tuple)):
+        s = 0
+        for x in v:
+            if isinstance(x, (bytes, bytearray, str)):
+                s += len(x)
+            else:
+                s += len(str(x))
+        return s
+    return len(str(v))
+
+
+def _storage_candidates(root, exclude_prefixes, storage_min_bytes):
+    out = []
+    for o in _iter_ops(root):
+        if _safe(o, "family", "") != "COMP":
+            continue
+        cpath = _safe(o, "path", "")
+        if _excluded(cpath, exclude_prefixes):
+            continue
+        st = _safe(o, "storage", None)
+        if not st:
+            continue
+        try:
+            keys = list(st.keys())
+        except Exception:
+            continue
+        for k in keys:
+            ks = str(k)
+            try:
+                v = st[k]
+            except Exception:
+                continue
+            kind = None
+            blobs = None
+            if isinstance(v, (bytes, bytearray)):
+                if len(v) >= storage_min_bytes:
+                    kind, blobs = "bytes", [bytes(v)]
+            elif isinstance(v, (list, tuple)) and len(v) and all(isinstance(x, (bytes, bytearray)) for x in v):
+                if sum(len(x) for x in v) >= storage_min_bytes:
+                    kind, blobs = "list", [bytes(x) for x in v]
+            if kind:
+                out.append({
+                    "comp": cpath, "comp_name": _safe(o, "name", "") or cpath.rsplit("/", 1)[-1],
+                    "key": ks, "kind": kind, "items": len(blobs),
+                    "bytes": sum(len(b) for b in blobs), "blobs": blobs,
+                    "unsafe_key": any(ch in ks for ch in "*?[]"),
+                    "op": o,
+                })
+    return out
+
+
+def _backup_candidates(root, exclude_prefixes, rx, corpus):
+    out = []
+    for o in _iter_ops(root):
+        if _safe(o, "family", "") != "COMP":
+            continue
+        cpath = _safe(o, "path", "")
+        if _excluded(cpath, exclude_prefixes):
+            continue
+        st = _safe(o, "storage", None)
+        if not st:
+            continue
+        try:
+            keys = list(st.keys())
+        except Exception:
+            continue
+        for k in keys:
+            ks = str(k)
+            if not rx.search(ks):
+                continue
+            try:
+                size = _storage_size(st[k])
+            except Exception:
+                size = 0
+            out.append({
+                "comp": cpath, "key": ks, "bytes": size,
+                "referenced": ks in corpus,
+                "unsafe_key": any(ch in ks for ch in "*?[]"),
+                "op": o,
+            })
+    return out
 
 
 def optimize_project(
@@ -196,14 +353,22 @@ def optimize_project(
     folder = _safe(proj, "folder", "") or ""
     source_toe = _current_toe_path()
     save_abs = os.path.abspath(save_path)
+    folder_abs = os.path.abspath(folder)
     if source_toe and os.path.abspath(source_toe) == save_abs:
         return {"error": "refusing to overwrite the source .toe", "source": source_toe}
+    if not (save_abs == folder_abs or save_abs.startswith(folder_abs + os.sep)):
+        return {
+            "error": "save_path must be inside the loaded project folder",
+            "folder": folder_abs, "save_path": save_abs,
+        }
 
     result = {
         "source_toe": source_toe,
         "save_path": save_abs,
         "min_text_bytes": min_text_bytes,
         "external_dir": external_dir,
+        "exclude_prefixes": list(exclude_prefixes),
+        "languages": list(languages),
         "storage_min_bytes": storage_min_bytes,
         "external_assets_dir": external_assets_dir,
         "shader_min_bytes": shader_min_bytes,
@@ -225,8 +390,9 @@ def optimize_project(
     result["source_bytes"] = before_bytes
     dat_map = []
     all_text_parts = []
+    allowed_text = {x.lower() for x in languages}
 
-    # --- collect candidates -------------------------------------------------
+    # --- scan DATs (read-only) ----------------------------------------------
     cands = []
     shader_cands = []
     for o in _iter_ops(root):
@@ -237,39 +403,34 @@ def optimize_project(
             text = _safe(o, "text", "")
             if text is None:
                 text = ""
-            n = len(text)
+            nb = _text_bytes(text)
         except Exception:
             continue
-        if n:
+        if text:
             all_text_parts.append(text)
         fv = _pval(o, "file")
-        lang = _pval(o, "language")
-        excluded = any(path.startswith(p) for p in exclude_prefixes)
-        lang_ok = not (languages and lang is not None and str(lang).lower() not in [x.lower() for x in languages])
+        lang = _lang(o)
+        excluded = _excluded(path, exclude_prefixes)
         file_empty = fv in (None, "")
-        if n >= map_bytes:
+        text_lang = _is_text_lang(lang, allowed_text)
+        glsl_lang = _is_glsl_lang(lang)
+        if nb >= map_bytes:
             dat_map.append({
-                "path": path, "bytes": n,
-                "sha16": _sha16_text(text) if n >= min(map_bytes, min_text_bytes) else "",
+                "path": path, "bytes": nb, "chars": len(text),
+                "sha16": _sha16_bytes(text.encode("utf-8", "replace")) if nb >= min(map_bytes, min_text_bytes) else "",
                 "file": fv if isinstance(fv, str) else ("" if fv is None else str(fv)),
                 "syncfile": _pval(o, "syncfile"),
                 "loadonstart": _pval(o, "loadonstart"),
                 "language": lang,
                 "excluded": excluded,
-                "candidate": (n >= min_text_bytes and file_empty and not excluded and lang_ok),
+                "candidate": (nb >= min_text_bytes and file_empty and not excluded and text_lang),
             })
-        if excluded:
+        if excluded or not file_empty:
             continue
-        if file_empty and n >= shader_min_bytes and _looks_like_shader(text, lang):
-            if not lang_ok or str(lang or "").lower() == "glsl":
-                shader_cands.append((n, o, text))
-                continue
-        if not file_empty:
-            continue
-        if not lang_ok:
-            continue
-        if n >= min_text_bytes:
-            cands.append((n, o, text))
+        if nb >= shader_min_bytes and glsl_lang:
+            shader_cands.append((nb, o, text))
+        elif nb >= min_text_bytes and text_lang:
+            cands.append((nb, o, text))
 
     dat_map.sort(key=lambda r: r["bytes"], reverse=True)
     result["map_bytes"] = map_bytes
@@ -278,198 +439,30 @@ def optimize_project(
     cands.sort(key=lambda t: t[0], reverse=True)
     shader_cands.sort(key=lambda t: t[0], reverse=True)
     result["candidates"] = [
-        {"path": _safe(o, "path", ""), "bytes": n, "sha16": _sha16_text(text)}
+        {"path": _safe(o, "path", ""), "bytes": n, "sha16": _sha16_bytes(text.encode("utf-8", "replace"))}
         for n, o, text in cands
     ]
     result["shader_candidates"] = [
-        {"path": _safe(o, "path", ""), "bytes": n, "sha16": _sha16_text(text)}
+        {"path": _safe(o, "path", ""), "bytes": n, "sha16": _sha16_bytes(text.encode("utf-8", "replace"))}
         for n, o, text in shader_cands
     ]
     all_text_corpus = "\n".join(all_text_parts)
-    if dry_run:
-        return result
 
-    # --- 1. externalize large embedded text DATs ---------------------------
-    used = set()
-    records = []
-    ext_root = os.path.join(folder, external_dir)
-    try:
-        os.makedirs(ext_root, exist_ok=True)
-    except Exception:
-        pass
-
-    for n, o, text in cands:
-        rec = {"path": _safe(o, "path", ""), "bytes": n, "sha16": _sha16_text(text)}
-        try:
-            fname = _safe_name(_safe(o, "name", ""), used, ".txt")
-            rel = (external_dir.rstrip("/") + "/" + fname).replace("\\", "/")
-            abs_path = os.path.join(folder, rel.replace("/", os.sep))
-            with open(abs_path, "w", encoding="utf-8", newline="") as f:
-                f.write(text)
-            with open(abs_path, "r", encoding="utf-8", newline="") as f:
-                if f.read() != text:
-                    raise RuntimeError("file round-trip mismatch")
-            rec["file"] = rel
-            rec["file_bytes"] = os.path.getsize(abs_path)
-            rec["file_sha16"] = _sha16_text(text)
-            o.par.file = rel
-            o.par.syncfile = False
-            o.par.loadonstart = True
-            o.text = ""
-            records.append((o, rec))
-        except Exception as e:
-            rec["error"] = str(e)[:200]
-        result["externalized"].append(rec)
-
-    # --- 2. externalize embedded GLSL shader DATs (lazy) --------------------
-    used_sh = set()
-    for n, o, text in shader_cands:
-        rec = {"path": _safe(o, "path", ""), "bytes": n, "sha16": _sha16_text(text)}
-        try:
-            fname = _safe_name(_safe(o, "name", ""), used_sh, ".glsl")
-            rel = (shaders_dir.rstrip("/") + "/" + fname).replace("\\", "/")
-            abs_path = os.path.join(folder, rel.replace("/", os.sep))
-            os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-            with open(abs_path, "w", encoding="utf-8", newline="") as f:
-                f.write(text)
-            with open(abs_path, "r", encoding="utf-8", newline="") as f:
-                if f.read() != text:
-                    raise RuntimeError("shader file round-trip mismatch")
-            rec["file"] = rel
-            rec["file_bytes"] = os.path.getsize(abs_path)
-            o.par.file = rel
-            o.par.syncfile = True
-            o.par.loadonstart = False
-            o.text = ""
-            rec["lazy"] = True
-        except Exception as e:
-            rec["error"] = str(e)[:200]
-        result["shaders_externalized"].append(rec)
-
-    # --- 3. externalize large COMP storage blobs + patch fetch callers ------
+    # --- storage blob plan ---------------------------------------------------
+    storage_plan = []
     if externalize_storage:
-        used_assets = set()
-        assets_root = os.path.join(folder, external_assets_dir)
-        try:
-            os.makedirs(assets_root, exist_ok=True)
-        except Exception:
-            pass
-        patched_comps = set()
-        for o in _iter_ops(root):
-            if _safe(o, "family", "") != "COMP":
-                continue
-            cpath = _safe(o, "path", "")
-            if any(cpath.startswith(x) for x in exclude_prefixes):
-                continue
-            st = _safe(o, "storage", None)
-            if not st:
-                continue
-            try:
-                keys = list(st.keys())
-            except Exception:
-                continue
-            comp_name = _safe(o, "name", "") or cpath.rsplit("/", 1)[-1] or "comp"
-            for k in keys:
-                try:
-                    v = st[k]
-                except Exception:
-                    continue
-                kind = None
-                blobs = None
-                if isinstance(v, (bytes, bytearray)):
-                    if len(v) >= storage_min_bytes:
-                        kind, blobs = "bytes", [bytes(v)]
-                elif isinstance(v, (list, tuple)) and len(v) and all(isinstance(x, (bytes, bytearray)) for x in v):
-                    if sum(len(x) for x in v) >= storage_min_bytes:
-                        kind, blobs = "list", [bytes(x) for x in v]
-                if not kind:
-                    continue
-                rec = {"comp": cpath, "key": str(k), "kind": kind,
-                       "items": len(blobs), "bytes": sum(len(x) for x in blobs)}
-                try:
-                    rels = []
-                    for i, b in enumerate(blobs):
-                        ext = _bytes_ext(b)
-                        base = re.sub(r"[^A-Za-z0-9_.-]+", "_", comp_name + "__" + str(k))
-                        fname = _safe_name(base + ("_" + str(i) if kind == "list" else ""), used_assets, ext)
-                        with open(os.path.join(assets_root, fname), "wb") as f:
-                            f.write(b)
-                        with open(os.path.join(assets_root, fname), "rb") as f:
-                            if f.read() != b:
-                                raise RuntimeError("blob round-trip mismatch")
-                        rels.append((external_assets_dir.rstrip("/") + "/" + fname).replace("\\", "/"))
-                    meta = {"kind": kind, "files": rels, "bytes": rec["bytes"]}
-                    if kind == "bytes":
-                        meta["file"] = rels[0]
-                    sidecar_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", comp_name + "__" + str(k)) + ".json"
-                    with open(os.path.join(assets_root, sidecar_name), "w", encoding="utf-8") as f:
-                        json.dump(meta, f)
-                    rec["files"] = rels
-                    rec["sidecar"] = (external_assets_dir.rstrip("/") + "/" + sidecar_name).replace("\\", "/")
-                    removed = False
-                    err = None
-                    if hasattr(o, "unstore"):
-                        try:
-                            o.unstore(str(k))
-                            removed = True
-                        except Exception as e:
-                            err = str(e)[:120]
-                    if not removed:
-                        try:
-                            del st[k]
-                            removed = True
-                        except Exception as e:
-                            err = str(e)[:120]
-                    rec["removed"] = removed
-                    if err:
-                        rec["error"] = err
-                    if removed:
-                        patched_comps.add(cpath)
-                except Exception as e:
-                    rec["error"] = str(e)[:200]
-                result["storage_externalized"].append(rec)
-
-        # patch DATs under the affected components: parent().fetch(...) -> _tdperf_fetch(...)
-        if patched_comps:
-            helper = _storage_helper_code(external_assets_dir)
-            for o in _iter_ops(root):
-                if _safe(o, "family", "") != "DAT":
-                    continue
-                p = _safe(o, "path", "")
-                if not any(p.startswith(c) for c in patched_comps):
-                    continue
-                if any(p.startswith(x) for x in exclude_prefixes):
-                    continue
-                t = _safe(o, "text", "")
-                if not isinstance(t, str) or "parent().fetch(" not in t:
-                    continue
-                if _pval(o, "file") not in (None, ""):
-                    result["code_patches"].append({"path": p, "skipped": "file-bound"})
-                    continue
-                if "_tdperf_fetch" in t:
-                    result["code_patches"].append({"path": p, "skipped": "already-patched"})
-                    continue
-                newt = helper + t.replace("parent().fetch(", "_tdperf_fetch(")
-                try:
-                    compile(newt, "<td-perf-patch>", "exec")
-                except SyntaxError as e:
-                    result["code_patches"].append({"path": p, "error": "syntax: " + str(e)[:150]})
-                    continue
-                o.text = newt
-                result["code_patches"].append({
-                    "path": p, "patched": True, "fetch_calls": t.count("parent().fetch("),
-                    "bytes_before": len(t), "bytes_after": len(newt),
-                    "sha16_before": _sha16_text(t), "sha16_after": _sha16_text(newt),
-                })
-
-    # --- 4. reference-checked backup-key pruning ----------------------------
+        storage_plan = _storage_candidates(root, exclude_prefixes, storage_min_bytes)
+    backup_plan = []
     if prune_backup_regex:
-        rx = re.compile(prune_backup_regex)
+        backup_plan = _backup_candidates(root, exclude_prefixes, re.compile(prune_backup_regex), all_text_corpus)
+    legacy_plan = []
+    if prune_storage_regex:
+        rx2 = re.compile(prune_storage_regex)
         for o in _iter_ops(root):
             if _safe(o, "family", "") != "COMP":
                 continue
             cpath = _safe(o, "path", "")
-            if any(cpath.startswith(x) for x in exclude_prefixes):
+            if _excluded(cpath, exclude_prefixes):
                 continue
             st = _safe(o, "storage", None)
             if not st:
@@ -480,85 +473,254 @@ def optimize_project(
                 continue
             for k in keys:
                 ks = str(k)
-                if not rx.search(ks):
-                    continue
-                rec = {"comp": cpath, "key": ks}
-                if ks in all_text_corpus:
-                    rec["skipped"] = "referenced"
-                    result["pruned_backup_keys"].append(rec)
-                    continue
-                try:
-                    v = st[k]
-                    rec["bytes"] = len(v) if isinstance(v, (str, bytes)) else len(str(v))
-                    removed = False
-                    if hasattr(o, "unstore"):
-                        try:
-                            o.unstore(ks)
-                            removed = True
-                        except Exception as e:
-                            rec["error"] = str(e)[:120]
-                    if not removed:
-                        try:
-                            del st[k]
-                            removed = True
-                        except Exception as e:
-                            rec["error"] = str(e)[:120]
-                    rec["removed"] = removed
-                except Exception as e:
-                    rec["error"] = str(e)[:150]
-                result["pruned_backup_keys"].append(rec)
+                if rx2.search(ks):
+                    legacy_plan.append({
+                        "comp": cpath, "key": ks, "bytes": _storage_size(st.get(k)),
+                        "referenced": ks in all_text_corpus,
+                        "unsafe_key": any(ch in ks for ch in "*?[]"), "op": o,
+                    })
+    if dry_run:
+        result["storage_candidates"] = [
+            {k: v for k, v in r.items() if k not in ("blobs", "op")} for r in storage_plan
+        ]
+        result["backup_prune_preview"] = [
+            {k: v for k, v in r.items() if k != "op"} for r in backup_plan
+        ]
+        result["legacy_prune_preview"] = [
+            {k: v for k, v in r.items() if k != "op"} for r in legacy_plan
+        ]
+        return result
 
-    # --- optional generic storage pruning (legacy explicit regex) -----------
-    if prune_storage_regex:
-        rx2 = re.compile(prune_storage_regex)
-        for o in _iter_ops(root):
-            if _safe(o, "family", "") != "COMP":
-                continue
-            st = _safe(o, "storage", None)
-            if not st:
+    # --- 1. storage blobs + fallback code patches ---------------------------
+    if storage_plan:
+        used_assets = set()
+        assets_root = os.path.join(folder, external_assets_dir)
+        os.makedirs(assets_root, exist_ok=True)
+        manifest_path = os.path.join(assets_root, "manifest.json")
+        manifest = {"entries": {}}
+        if os.path.exists(manifest_path):
+            try:
+                manifest = json.load(open(manifest_path, "r", encoding="utf-8"))
+                manifest.setdefault("entries", {})
+            except Exception:
+                manifest = {"entries": {}}
+        patched_comps = set()
+        for r in storage_plan:
+            o, k = r["op"], r["key"]
+            rec = {"comp": r["comp"], "key": k, "kind": r["kind"], "items": r["items"], "bytes": r["bytes"]}
+            if r["unsafe_key"]:
+                rec["error"] = "unsafe key characters; skipped"
+                result["storage_externalized"].append(rec)
                 continue
             try:
-                keys = list(st.keys())
-            except Exception:
-                continue
-            for k in keys:
-                if not rx2.search(str(k)):
-                    continue
+                rels = []
+                for i, b in enumerate(r["blobs"]):
+                    base = _safe_base(r["comp_name"] + "__" + k) + ("_" + str(i) if r["kind"] == "list" else "")
+                    fname = _asset_name(assets_root, base, _bytes_ext(b), b, used_assets)
+                    with open(os.path.join(assets_root, fname), "wb") as f:
+                        f.write(b)
+                    with open(os.path.join(assets_root, fname), "rb") as f:
+                        if f.read() != b:
+                            raise RuntimeError("blob round-trip mismatch")
+                    rels.append((external_assets_dir.rstrip("/") + "/" + fname).replace("\\", "/"))
+                manifest["entries"][str(r["comp"]) + "|" + k] = {
+                    "kind": r["kind"], "files": rels, "bytes": r["bytes"],
+                }
+                with open(manifest_path, "w", encoding="utf-8") as f:
+                    json.dump(manifest, f)
+                rec["files"] = rels
+                rec["manifest"] = (external_assets_dir.rstrip("/") + "/manifest.json").replace("\\", "/")
+                removed = False
+                err = None
+                if hasattr(o, "unstore"):
+                    try:
+                        o.unstore(k)
+                    except Exception as e:
+                        err = str(e)[:120]
+                if not removed:
+                    try:
+                        st = _safe(o, "storage", None)
+                        if st is not None and k in st:
+                            del st[k]
+                    except Exception as e:
+                        err = str(e)[:120]
                 try:
-                    v = st[k]
-                    size = len(v) if isinstance(v, (str, bytes)) else len(str(v))
+                    st2 = _safe(o, "storage", None)
+                    removed = st2 is not None and k not in st2
+                except Exception:
                     removed = False
-                    if hasattr(o, "unstore"):
-                        try:
-                            o.unstore(str(k))
-                            removed = True
-                        except Exception:
-                            pass
-                    if not removed:
-                        del st[k]
-                    result["pruned_storage"].append({
-                        "path": _safe(o, "path", ""), "key": str(k), "bytes": size,
-                    })
-                except Exception as e:
-                    result["pruned_storage"].append({
-                        "path": _safe(o, "path", ""), "key": str(k), "error": str(e)[:120],
-                    })
+                rec["removed"] = removed
+                if err:
+                    rec["error"] = err
+                if removed:
+                    patched_comps.add(r["comp"])
+            except Exception as e:
+                rec["error"] = str(e)[:200]
+            result["storage_externalized"].append(rec)
+
+        if patched_comps:
+            helper = _storage_helper_code(external_assets_dir)
+            keys_ext = {r["key"] for r in storage_plan}
+            for o in _iter_ops(root):
+                if _safe(o, "family", "") != "DAT":
+                    continue
+                p = _safe(o, "path", "")
+                if _excluded(p, exclude_prefixes):
+                    continue
+                t = _safe(o, "text", "")
+                if not isinstance(t, str) or "parent().fetch(" not in t:
+                    continue
+                if not (any(_under(p, c) for c in patched_comps) or any(k in t for k in keys_ext)):
+                    continue
+                if _pval(o, "file") not in (None, ""):
+                    result["code_patches"].append({"path": p, "skipped": "file-bound"})
+                    continue
+                if "_tdperf_fetch" in t:
+                    result["code_patches"].append({"path": p, "skipped": "already-patched"})
+                    continue
+                newt = t.replace("parent().fetch(", "_tdperf_fetch(")
+                if "from __future__" in newt.split("\n", 3)[0:3]:
+                    # keep __future__ imports first: insert helper after them
+                    lines = newt.split("\n")
+                    idx = 0
+                    for i, ln in enumerate(lines[:50]):
+                        if ln.startswith("from __future__"):
+                            idx = i + 1
+                    newt = "\n".join(lines[:idx]) + "\n" + helper + "\n".join(lines[idx:])
+                else:
+                    newt = helper + newt
+                try:
+                    compile(newt, "<td-perf-patch>", "exec")
+                except SyntaxError as e:
+                    result["code_patches"].append({"path": p, "error": "syntax: " + str(e)[:150]})
+                    continue
+                o.text = newt
+                result["code_patches"].append({
+                    "path": p, "patched": True, "fetch_calls": t.count("parent().fetch("),
+                    "bytes_before": len(t), "bytes_after": len(newt),
+                    "sha16_before": _sha16_bytes(t), "sha16_after": _sha16_bytes(newt),
+                })
+
+    # --- 2./3. externalize text and shader DATs -----------------------------
+    used = set()
+    records = []
+    ext_root = os.path.join(folder, external_dir)
+    os.makedirs(ext_root, exist_ok=True)
+
+    for n, o, text in cands:
+        rec = {"path": _safe(o, "path", ""), "bytes": n, "chars": len(text), "sha16": _sha16_bytes(text)}
+        try:
+            fname = _safe_name(_safe(o, "name", ""), used, ".txt")
+            rel = (external_dir.rstrip("/") + "/" + fname).replace("\\", "/")
+            abs_path = os.path.join(folder, rel.replace("/", os.sep))
+            with open(abs_path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+            with open(abs_path, "r", encoding="utf-8", newline="") as f:
+                if f.read() != text:
+                    raise RuntimeError("file round-trip mismatch")
+            rec["file"] = rel
+            rec["file_bytes"] = _text_bytes(text)
+            o.par.file = rel
+            o.par.syncfile = False
+            o.par.loadonstart = True
+            o.text = ""
+            records.append((o, rec))
+        except Exception as e:
+            rec["error"] = str(e)[:200]
+        result["externalized"].append(rec)
+
+    used_sh = set()
+    if externalize_shaders:
+        sh_root = os.path.join(folder, shaders_dir)
+        os.makedirs(sh_root, exist_ok=True)
+        for n, o, text in shader_cands:
+            rec = {"path": _safe(o, "path", ""), "bytes": n, "chars": len(text), "sha16": _sha16_bytes(text)}
+            try:
+                fname = _safe_name(_safe(o, "name", ""), used_sh, ".glsl")
+                rel = (shaders_dir.rstrip("/") + "/" + fname).replace("\\", "/")
+                abs_path = os.path.join(folder, rel.replace("/", os.sep))
+                with open(abs_path, "w", encoding="utf-8", newline="") as f:
+                    f.write(text)
+                with open(abs_path, "r", encoding="utf-8", newline="") as f:
+                    if f.read() != text:
+                        raise RuntimeError("shader file round-trip mismatch")
+                rec["file"] = rel
+                rec["file_bytes"] = _text_bytes(text)
+                o.par.file = rel
+                o.par.syncfile = False
+                o.par.loadonstart = True
+                o.text = ""
+                rec["mode"] = "file+syncfile_off+loadonstart_on"
+                records.append((o, rec))
+            except Exception as e:
+                rec["error"] = str(e)[:200]
+            result["shaders_externalized"].append(rec)
+
+    # --- 4. reference-checked backup pruning + legacy prune ------------------
+    def _remove_key(o, k, rec):
+        if any(ch in k for ch in "*?[]"):
+            rec["error"] = "unsafe key characters; skipped"
+            return False
+        err = None
+        if hasattr(o, "unstore"):
+            try:
+                o.unstore(k)
+            except Exception as e:
+                err = str(e)[:120]
+        try:
+            st = _safe(o, "storage", None)
+            if st is not None and k in st:
+                del st[k]
+        except Exception as e:
+            if not err:
+                err = str(e)[:120]
+        try:
+            st2 = _safe(o, "storage", None)
+            removed = st2 is not None and k not in st2
+        except Exception:
+            removed = False
+        if err and not removed:
+            rec["error"] = err
+        return removed
+
+    for r in backup_plan:
+        rec = {"comp": r["comp"], "key": r["key"], "bytes": r["bytes"]}
+        if r["referenced"]:
+            rec["skipped"] = "referenced"
+        else:
+            rec["removed"] = _remove_key(r["op"], r["key"], rec)
+        result["pruned_backup_keys"].append(rec)
+
+    for r in legacy_plan:
+        rec = {"comp": r["comp"], "key": r["key"], "bytes": r["bytes"]}
+        if r["referenced"]:
+            rec["skipped"] = "referenced"
+            rec["note"] = "prune_storage_regex now reference-checked"
+        else:
+            rec["removed"] = _remove_key(r["op"], r["key"], rec)
+        result["pruned_storage"].append(rec)
 
     # --- 5. save candidate ---------------------------------------------------
+    pre_exists = os.path.exists(save_abs)
+    pre_hash = _sha256_file(save_abs) if pre_exists else None
     try:
         save_dir = os.path.dirname(save_abs)
         if save_dir and not os.path.isdir(save_dir):
             os.makedirs(save_dir, exist_ok=True)
-        proj.save(save_abs)
+        save_ret = proj.save(save_abs)
         if os.path.exists(save_abs):
+            new_hash = _sha256_file(save_abs)
+            saved_ok = save_ret is not False and (not pre_exists or new_hash != pre_hash)
             result["saved"] = {
                 "path": save_abs,
                 "bytes": os.path.getsize(save_abs),
-                "sha256": _sha256_file(save_abs),
+                "sha256": new_hash,
                 "delta_bytes": (os.path.getsize(save_abs) - before_bytes) if before_bytes else None,
+                "save_return": save_ret if isinstance(save_ret, (bool, type(None))) else str(save_ret)[:80],
+                "verified_changed": saved_ok,
             }
         else:
-            result["saved"] = {"path": save_abs, "error": "save did not create file"}
+            result["saved"] = {"path": save_abs, "error": "save did not create file", "save_return": str(save_ret)[:80]}
     except Exception as e:
         result["saved"] = {"path": save_abs, "error": str(e)[:300]}
 
@@ -574,7 +736,7 @@ def optimize_project(
                 while time.time() < deadline:
                     try:
                         t = _safe(o, "text", "")
-                        if len(t) == rec["bytes"] and _sha16_text(t) == rec["sha16"]:
+                        if _sha16_bytes(t) == rec["sha16"] and _text_bytes(t) == rec["bytes"]:
                             restored = True
                             break
                     except Exception:

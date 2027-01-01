@@ -174,9 +174,11 @@ print(json.dumps(optimize_project(save_path=r"D:/perf/candidate_01_external.toe"
 ```
 
 `optimize_project` now automates the full set: large text DATs, embedded GLSL shaders
-(`code/embedded_shaders/`, syncfile on + loadonstart off = lazy), COMP storage blobs
-(`code/embedded_assets/` + per-key JSON sidecar) with a generated `_tdperf_fetch` fallback
-helper injected into `parent().fetch(...)` callers, and reference-checked backup-key pruning.
+(`code/embedded_shaders/`, file + syncfile off + loadonstart on; externalization only, not
+deferred compilation), COMP storage blobs (`code/embedded_assets/` + a `manifest.json`) with a
+generated `_tdperf_fetch` fallback helper injected into `parent().fetch(...)` callers, and
+reference-checked backup-key pruning. `save_path` must be inside the loaded project folder;
+use `dry_run=True` (or pipeline `--dry-run`) for a non-mutating plan first.
 
 Host-side helpers (with a TDMCP token file):
 

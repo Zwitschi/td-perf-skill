@@ -138,6 +138,7 @@ def main():
     ap.add_argument("--shader-min-bytes", type=int, default=50000)
     ap.add_argument("--external-assets-dir", default="code/embedded_assets")
     ap.add_argument("--shaders-dir", default="code/embedded_shaders")
+    ap.add_argument("--dry-run", action="store_true", help="optimize: plan only, no changes/save")
     ap.add_argument("--local-scripts", default="")
     a = ap.parse_args()
     token = open(a.token_file).read().strip()
@@ -171,6 +172,8 @@ def main():
             not a.no_storage, a.storage_min_bytes, a.external_assets_dir)
         extra += ", externalize_shaders=%r, shader_min_bytes=%d, shaders_dir=%r" % (
             not a.no_shaders, a.shader_min_bytes, a.shaders_dir)
+        if a.dry_run:
+            extra += ", dry_run=True"
         code = (
             "exec(open(r'C:/temp/td_perf/td_perf_optimize.py', encoding='utf-8').read(), globals())\n"
             "import json\nprint(json.dumps(optimize_project(save_path=%r, min_text_bytes=%d, map_bytes=%d, external_dir=%r%s)))\n"

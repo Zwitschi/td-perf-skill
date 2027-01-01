@@ -95,12 +95,12 @@ def main():
                 r.get("path"), r.get("bytes"), r.get("sha16"), r.get("file", ""), r.get("restored")))
         sh = op.get("shaders_externalized") or []
         if sh:
-            out.append("\n### Externalized shader DATs (lazy: file + syncfile on + loadonstart off)\n")
-            out.append("| DAT path | bytes | sha16 | file | lazy | error |\n| --- | ---: | --- | --- | --- | --- |")
+            out.append("\n### Externalized shader DATs (file + syncfile off + loadonstart on)\n")
+            out.append("| DAT path | bytes | sha16 | file | mode | restored | error |\n| --- | ---: | --- | --- | --- | --- | --- |")
             for r in sh:
-                out.append("| `%s` | %s | `%s` | `%s` | %s | %s |" % (
+                out.append("| `%s` | %s | `%s` | `%s` | %s | %s | %s |" % (
                     r.get("path"), r.get("bytes"), r.get("sha16"), r.get("file", ""),
-                    r.get("lazy"), r.get("error", "")))
+                    r.get("mode", ""), r.get("restored"), r.get("error", "")))
         stx = op.get("storage_externalized") or []
         if stx:
             out.append("\n### Externalized storage blobs\n")

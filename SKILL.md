@@ -62,13 +62,18 @@ separate tracks:
    with an absolute `save_path` different from the source `.toe` (candidate naming:
    `perf<build>_candidate_NN_<change>.toe`). The script:
    - externalizes large text DATs to `code/embedded_text/` (file + loadonstart on, inline cleared);
-   - externalizes embedded shader DATs to `code/embedded_shaders/` (file + syncfile on +
-     loadonstart off — lazy: text is read when the DAT is needed, not embedded in the `.toe`);
-   - externalizes storage blobs to `code/embedded_assets/` with a per-key JSON sidecar, removes
-     the storage key, then prepends a generated `_tdperf_fetch` fallback helper to DATs under the
-     affected components and rewrites their `parent().fetch(...)` calls to it (compile-checked);
+   - externalizes embedded GLSL shader DATs to `code/embedded_shaders/` (file + syncfile off +
+     loadonstart on, inline cleared — same mechanism as text DATs; this removes source from the
+     `.toe` but does NOT defer shader compilation, which still happens when the op cooks);
+   - externalizes storage blobs to `code/embedded_assets/` with one `manifest.json` keyed by
+     `<comp path>|<key>`, removes the storage key (verified), then prepends a generated
+     `_tdperf_fetch` fallback helper to DATs under the affected components (or that name an
+     externalized key) and rewrites their `parent().fetch(...)` calls to it (compile-checked);
    - optionally prunes reference-checked backup keys;
-   - saves, pulses `loadonstartpulse` on externalized text DATs and verifies live text hashes.
+   - saves, pulses `loadonstartpulse` on externalized text/shader DATs and verifies live hashes.
+   `save_path` must be inside the loaded project's folder (relative files resolve there); the
+   loaded session is mutated in place, so use a disposable project copy when a clean restore
+   matters, and call with `dry_run=True` first to preview storage/patch/prune plans.
    Run `python3 tests/test_optimize_offline.py` for the offline pipeline test.
 5. **Verify.** Check the saved size (gate: at least 10% below the recorded baseline), run
    `toeexpand` on a copy to confirm small `.text` stubs and the external files, inspect

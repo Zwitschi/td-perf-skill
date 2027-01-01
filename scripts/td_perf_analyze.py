@@ -117,26 +117,33 @@ def analyze_project(min_bytes=1000000, map_bytes=100000, max_dat=25,
             if text is None:
                 text = ""
             n = len(text)
+            nb = len(text.encode("utf-8", "replace")) if isinstance(text, str) else len(text)
         except Exception:
             continue
         path = _safe(o, "path", "")
         file_val = _pval(o, "file")
+        lang = _pval(o, "language")
+        lang_s = str(lang or "").lower()
+        glsl_lang = lang_s in ("glsl", "glslv", "glslf", "glslcompute", "glslmat")
+        text_lang = (not glsl_lang) and lang_s in {"text", "plain", "input", ""}
         rec = {
             "path": path,
-            "bytes": n,
+            "bytes": nb,
+            "chars": n,
             "file": file_val if isinstance(file_val, str) else ("" if file_val is None else str(file_val)),
             "syncfile": _pval(o, "syncfile"),
             "loadonstart": _pval(o, "loadonstart"),
-            "language": _pval(o, "language"),
-            "sha16": _sha16(text) if n >= min(min_bytes, map_bytes) else "",
+            "language": lang,
+            "sha16": _sha16(text) if nb >= min(min_bytes, map_bytes) else "",
         }
         dat_top.append(rec)
         excluded = any(path.startswith(p) for p in exclude_prefixes)
-        is_candidate = n >= min_bytes and not rec["file"] and not excluded
-        if n >= map_bytes:
+        is_candidate = nb >= min_bytes and not rec["file"] and not excluded and text_lang
+        if nb >= map_bytes:
             m = dict(rec)
             m["excluded"] = excluded
             m["candidate"] = is_candidate
+            m["glsl"] = glsl_lang
             dat_map.append(m)
         if is_candidate:
             candidates.append(rec)
@@ -163,17 +170,23 @@ def analyze_project(min_bytes=1000000, map_bytes=100000, max_dat=25,
             except Exception:
                 continue
             try:
-                if isinstance(v, (str, bytes)):
+                if isinstance(v, (str, bytes, bytearray)):
                     l = len(v)
+                elif isinstance(v, (list, tuple)):
+                    l = 0
+                    for x in v:
+                        l += len(x) if isinstance(x, (bytes, bytearray, str)) else len(str(x))
                 else:
                     l = len(str(v))
             except Exception:
                 l = 0
+            cpath = _safe(o, "path", "")
             storage_items.append({
-                "path": _safe(o, "path", ""),
+                "path": cpath,
                 "key": str(k),
                 "approx_bytes": l,
                 "value_type": type(v).__name__,
+                "excluded": any(cpath.startswith(p) for p in exclude_prefixes),
             })
     storage_items.sort(key=lambda r: r["approx_bytes"], reverse=True)
     storage_map = [r for r in storage_items if r["approx_bytes"] >= storage_map_bytes]
