@@ -43,6 +43,8 @@ import os
 import re
 import time
 
+_PARENT_FETCH_RE = re.compile(r"(?<![\w.])parent\(\)\.fetch\(")
+
 
 def _safe(obj, name, default=None):
     try:
@@ -199,20 +201,30 @@ def _is_text_lang(lang, allowed):
 
 
 def _storage_helper_code(assets_dir_rel):
-    # The helper accepts the same positional/keyword args as COMP.fetch and
-    # passes them to the real fetch first; if the storage key is absent it looks
-    # up the single manifest (comp path + key), walking ancestors if search=True.
+    # Same args as COMP.fetch. Probe the live storage with a private sentinel
+    # default (never a caller default, and without storeDefault) so a missing
+    # key falls back to the manifest files; then honour storeDefault by storing
+    # the resolved value.
     return (
         "# td-perf-skill: generated storage fallback loader for externalized blobs\n"
         "def _tdperf_fetch(key, *args, **kw):\n"
+        "    _sentinel = object()\n"
+        "    _store_default = kw.pop('storeDefault', False)\n"
+        "    _probe_args = list(args)\n"
+        "    _probe_kw = dict(kw)\n"
+        "    if _probe_args:\n"
+        "        _probe_args[0] = _sentinel\n"
+        "    else:\n"
+        "        _probe_kw['default'] = _sentinel\n"
         "    try:\n"
-        "        v = parent().fetch(key, *args, **kw)\n"
-        "        if v is not None:\n"
-        "            return v\n"
+        "        v = parent().fetch(key, *_probe_args, **_probe_kw)\n"
         "    except Exception:\n"
-        "        pass\n"
+        "        v = None\n"
+        "    if v is not _sentinel and v is not None:\n"
+        "        return v\n"
         "    default = args[0] if args else kw.get('default', None)\n"
         "    search = args[1] if len(args) > 1 else kw.get('search', True)\n"
+        "    _val = default\n"
         "    try:\n"
         "        import json as _json\n"
         "        from pathlib import Path as _Path\n"
@@ -225,9 +237,11 @@ def _storage_helper_code(assets_dir_rel):
         "                _e = _entries.get(str(_c.path) + '|' + str(key))\n"
         "                if _e:\n"
         "                    if _e.get('kind') == 'list':\n"
-        "                        return [(_Path(project.folder) / f).read_bytes() for f in _e.get('files', [])]\n"
+        "                        _val = [(_Path(project.folder) / f).read_bytes() for f in _e.get('files', [])]\n"
+        "                        break\n"
         "                    if _e.get('kind') == 'bytes' and _e.get('files'):\n"
-        "                        return (_Path(project.folder) / _e['files'][0]).read_bytes()\n"
+        "                        _val = (_Path(project.folder) / _e['files'][0]).read_bytes()\n"
+        "                        break\n"
         "                if not search:\n"
         "                    break\n"
         "                try:\n"
@@ -237,7 +251,12 @@ def _storage_helper_code(assets_dir_rel):
         "                _tries += 1\n"
         "    except Exception:\n"
         "        pass\n"
-        "    return default\n\n"
+        "    if _store_default:\n"
+        "        try:\n"
+        "            parent().store(key, _val)\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "    return _val\n\n"
     )
 
 
@@ -253,6 +272,62 @@ def _storage_size(v):
                 s += len(str(x))
         return s
     return len(str(v))
+
+
+def _write_text_unique(folder, rel_dir, base, ext, text, used):
+    i = 1
+    cand = base + ext
+    while True:
+        if cand in used:
+            cand = f"{base}_{i}{ext}"
+            i += 1
+            continue
+        p = os.path.join(folder, rel_dir.replace("/", os.sep), cand)
+        if os.path.exists(p):
+            try:
+                with open(p, "r", encoding="utf-8", newline="") as f:
+                    if f.read() == text:
+                        used.add(cand)
+                        return (rel_dir.rstrip("/") + "/" + cand).replace("\\", "/")
+            except Exception:
+                pass
+            cand = f"{base}_{i}{ext}"
+            i += 1
+            continue
+        with open(p, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        with open(p, "r", encoding="utf-8", newline="") as f:
+            if f.read() != text:
+                raise RuntimeError("file round-trip mismatch")
+        used.add(cand)
+        return (rel_dir.rstrip("/") + "/" + cand).replace("\\", "/")
+
+
+def _remove_storage_key(o, k, rec):
+    if any(ch in k for ch in "*?[]"):
+        rec["error"] = "unsafe key characters; skipped"
+        return False
+    err = None
+    if hasattr(o, "unstore"):
+        try:
+            o.unstore(k)
+        except Exception as e:
+            err = str(e)[:120]
+    try:
+        st = _safe(o, "storage", None)
+        if st is not None and k in st:
+            del st[k]
+    except Exception as e:
+        if not err:
+            err = str(e)[:120]
+    try:
+        st2 = _safe(o, "storage", None)
+        removed = st2 is not None and k not in st2
+    except Exception:
+        removed = False
+    if err and not removed:
+        rec["error"] = err
+    return removed
 
 
 def _storage_candidates(root, exclude_prefixes, storage_min_bytes):
@@ -277,18 +352,19 @@ def _storage_candidates(root, exclude_prefixes, storage_min_bytes):
             except Exception:
                 continue
             kind = None
-            blobs = None
+            items = 0
+            size = 0
             if isinstance(v, (bytes, bytearray)):
                 if len(v) >= storage_min_bytes:
-                    kind, blobs = "bytes", [bytes(v)]
+                    kind, items, size = "bytes", 1, len(v)
             elif isinstance(v, (list, tuple)) and len(v) and all(isinstance(x, (bytes, bytearray)) for x in v):
-                if sum(len(x) for x in v) >= storage_min_bytes:
-                    kind, blobs = "list", [bytes(x) for x in v]
+                s = sum(len(x) for x in v)
+                if s >= storage_min_bytes:
+                    kind, items, size = "list", len(v), s
             if kind:
                 out.append({
                     "comp": cpath, "comp_name": _safe(o, "name", "") or cpath.rsplit("/", 1)[-1],
-                    "key": ks, "kind": kind, "items": len(blobs),
-                    "bytes": sum(len(b) for b in blobs), "blobs": blobs,
+                    "key": ks, "kind": kind, "items": items, "bytes": size,
                     "unsafe_key": any(ch in ks for ch in "*?[]"),
                     "op": o,
                 })
@@ -356,9 +432,9 @@ def optimize_project(
     folder_abs = os.path.abspath(folder)
     if source_toe and os.path.abspath(source_toe) == save_abs:
         return {"error": "refusing to overwrite the source .toe", "source": source_toe}
-    if not (save_abs == folder_abs or save_abs.startswith(folder_abs + os.sep)):
+    if os.path.normcase(os.path.realpath(os.path.dirname(save_abs))) != os.path.normcase(os.path.realpath(folder_abs)):
         return {
-            "error": "save_path must be inside the loaded project folder",
+            "error": "save_path directory must be the loaded project folder",
             "folder": folder_abs, "save_path": save_abs,
         }
 
@@ -481,7 +557,7 @@ def optimize_project(
                     })
     if dry_run:
         result["storage_candidates"] = [
-            {k: v for k, v in r.items() if k not in ("blobs", "op")} for r in storage_plan
+            {k: v for k, v in r.items() if k != "op"} for r in storage_plan
         ]
         result["backup_prune_preview"] = [
             {k: v for k, v in r.items() if k != "op"} for r in backup_plan
@@ -489,9 +565,29 @@ def optimize_project(
         result["legacy_prune_preview"] = [
             {k: v for k, v in r.items() if k != "op"} for r in legacy_plan
         ]
+        preview = []
+        if storage_plan:
+            keys_ext_pre = {r["key"] for r in storage_plan}
+            comps_pre = {r["comp"] for r in storage_plan}
+            for o in _iter_ops(root):
+                if _safe(o, "family", "") != "DAT":
+                    continue
+                p = _safe(o, "path", "")
+                if _excluded(p, exclude_prefixes):
+                    continue
+                t = _safe(o, "text", "")
+                if not isinstance(t, str) or not _PARENT_FETCH_RE.search(t):
+                    continue
+                if not (any(_under(p, c) for c in comps_pre) or any(k in t for k in keys_ext_pre)):
+                    continue
+                preview.append({
+                    "path": p, "fetch_calls": len(_PARENT_FETCH_RE.findall(t)),
+                    "file_bound": bool(_pval(o, "file")),
+                })
+        result["code_patches_preview"] = preview
         return result
 
-    # --- 1. storage blobs + fallback code patches ---------------------------
+    # --- 1. storage blobs, fallback code patches, then key removal ----------
     if storage_plan:
         used_assets = set()
         assets_root = os.path.join(folder, external_assets_dir)
@@ -500,11 +596,16 @@ def optimize_project(
         manifest = {"entries": {}}
         if os.path.exists(manifest_path):
             try:
-                manifest = json.load(open(manifest_path, "r", encoding="utf-8"))
+                with open(manifest_path, "r", encoding="utf-8") as mf:
+                    manifest = json.load(mf)
+                if not isinstance(manifest, dict) or not isinstance(manifest.get("entries", {}), dict):
+                    raise ValueError("manifest structure invalid")
                 manifest.setdefault("entries", {})
-            except Exception:
-                manifest = {"entries": {}}
-        patched_comps = set()
+            except Exception as e:
+                return {"error": "existing manifest unreadable; not modified: " + str(e)[:160], "manifest": manifest_path}
+
+        pending = []
+        plan_by_comp = {}
         for r in storage_plan:
             o, k = r["op"], r["key"]
             rec = {"comp": r["comp"], "key": k, "kind": r["kind"], "items": r["items"], "bytes": r["bytes"]}
@@ -513,8 +614,17 @@ def optimize_project(
                 result["storage_externalized"].append(rec)
                 continue
             try:
+                st = _safe(o, "storage", None)
+                if st is None or k not in st:
+                    rec["error"] = "storage key missing"
+                    result["storage_externalized"].append(rec)
+                    continue
+                v = st[k]
+                blobs = [bytes(v)] if r["kind"] == "bytes" else [bytes(x) for x in v]
+                if sum(len(b) for b in blobs) != r["bytes"]:
+                    raise RuntimeError("storage changed during run")
                 rels = []
-                for i, b in enumerate(r["blobs"]):
+                for i, b in enumerate(blobs):
                     base = _safe_base(r["comp_name"] + "__" + k) + ("_" + str(i) if r["kind"] == "list" else "")
                     fname = _asset_name(assets_root, base, _bytes_ext(b), b, used_assets)
                     with open(os.path.join(assets_root, fname), "wb") as f:
@@ -523,44 +633,30 @@ def optimize_project(
                         if f.read() != b:
                             raise RuntimeError("blob round-trip mismatch")
                     rels.append((external_assets_dir.rstrip("/") + "/" + fname).replace("\\", "/"))
-                manifest["entries"][str(r["comp"]) + "|" + k] = {
-                    "kind": r["kind"], "files": rels, "bytes": r["bytes"],
-                }
+                mkey = str(r["comp"]) + "|" + k
+                existing = manifest["entries"].get(mkey)
+                if existing is not None and (existing.get("kind") != r["kind"] or existing.get("bytes") != r["bytes"]):
+                    rec["error"] = "manifest entry conflict (different blob); not overwritten, key kept"
+                    result["storage_externalized"].append(rec)
+                    continue
+                manifest["entries"][mkey] = {"kind": r["kind"], "files": rels, "bytes": r["bytes"]}
                 with open(manifest_path, "w", encoding="utf-8") as f:
                     json.dump(manifest, f)
                 rec["files"] = rels
                 rec["manifest"] = (external_assets_dir.rstrip("/") + "/manifest.json").replace("\\", "/")
-                removed = False
-                err = None
-                if hasattr(o, "unstore"):
-                    try:
-                        o.unstore(k)
-                    except Exception as e:
-                        err = str(e)[:120]
-                if not removed:
-                    try:
-                        st = _safe(o, "storage", None)
-                        if st is not None and k in st:
-                            del st[k]
-                    except Exception as e:
-                        err = str(e)[:120]
-                try:
-                    st2 = _safe(o, "storage", None)
-                    removed = st2 is not None and k not in st2
-                except Exception:
-                    removed = False
-                rec["removed"] = removed
-                if err:
-                    rec["error"] = err
-                if removed:
-                    patched_comps.add(r["comp"])
+                rec["removed"] = False
+                pending.append((r, rec))
+                plan_by_comp.setdefault(r["comp"], []).append((r, rec))
             except Exception as e:
                 rec["error"] = str(e)[:200]
             result["storage_externalized"].append(rec)
 
-        if patched_comps:
+        # patch callers BEFORE removing any storage key
+        patch_failed_comps = set()
+        if plan_by_comp:
             helper = _storage_helper_code(external_assets_dir)
             keys_ext = {r["key"] for r in storage_plan}
+            comps_plan = set(plan_by_comp)
             for o in _iter_ops(root):
                 if _safe(o, "family", "") != "DAT":
                     continue
@@ -568,24 +664,24 @@ def optimize_project(
                 if _excluded(p, exclude_prefixes):
                     continue
                 t = _safe(o, "text", "")
-                if not isinstance(t, str) or "parent().fetch(" not in t:
+                if not isinstance(t, str) or not _PARENT_FETCH_RE.search(t):
                     continue
-                if not (any(_under(p, c) for c in patched_comps) or any(k in t for k in keys_ext)):
+                under = [c for c in comps_plan if _under(p, c)]
+                if not under and not any(k in t for k in keys_ext):
                     continue
                 if _pval(o, "file") not in (None, ""):
                     result["code_patches"].append({"path": p, "skipped": "file-bound"})
+                    for c in under:
+                        patch_failed_comps.add(c)
                     continue
                 if "_tdperf_fetch" in t:
                     result["code_patches"].append({"path": p, "skipped": "already-patched"})
                     continue
-                newt = t.replace("parent().fetch(", "_tdperf_fetch(")
-                if "from __future__" in newt.split("\n", 3)[0:3]:
-                    # keep __future__ imports first: insert helper after them
-                    lines = newt.split("\n")
-                    idx = 0
-                    for i, ln in enumerate(lines[:50]):
-                        if ln.startswith("from __future__"):
-                            idx = i + 1
+                newt = _PARENT_FETCH_RE.sub("_tdperf_fetch(", t)
+                lines = newt.split("\n")
+                fut = [i for i, ln in enumerate(lines[:50]) if ln.startswith("from __future__")]
+                if fut:
+                    idx = max(fut) + 1
                     newt = "\n".join(lines[:idx]) + "\n" + helper + "\n".join(lines[idx:])
                 else:
                     newt = helper + newt
@@ -593,13 +689,22 @@ def optimize_project(
                     compile(newt, "<td-perf-patch>", "exec")
                 except SyntaxError as e:
                     result["code_patches"].append({"path": p, "error": "syntax: " + str(e)[:150]})
+                    for c in under:
+                        patch_failed_comps.add(c)
                     continue
                 o.text = newt
                 result["code_patches"].append({
-                    "path": p, "patched": True, "fetch_calls": t.count("parent().fetch("),
+                    "path": p, "patched": True, "fetch_calls": len(_PARENT_FETCH_RE.findall(t)),
                     "bytes_before": len(t), "bytes_after": len(newt),
                     "sha16_before": _sha16_bytes(t), "sha16_after": _sha16_bytes(newt),
                 })
+
+        # remove storage keys only for components with no patch failure
+        for r, rec in pending:
+            if r["comp"] in patch_failed_comps:
+                rec["error"] = "not removed: fetch patch failed/skipped in component"
+                continue
+            rec["removed"] = _remove_storage_key(r["op"], r["key"], rec)
 
     # --- 2./3. externalize text and shader DATs -----------------------------
     used = set()
@@ -657,31 +762,7 @@ def optimize_project(
             result["shaders_externalized"].append(rec)
 
     # --- 4. reference-checked backup pruning + legacy prune ------------------
-    def _remove_key(o, k, rec):
-        if any(ch in k for ch in "*?[]"):
-            rec["error"] = "unsafe key characters; skipped"
-            return False
-        err = None
-        if hasattr(o, "unstore"):
-            try:
-                o.unstore(k)
-            except Exception as e:
-                err = str(e)[:120]
-        try:
-            st = _safe(o, "storage", None)
-            if st is not None and k in st:
-                del st[k]
-        except Exception as e:
-            if not err:
-                err = str(e)[:120]
-        try:
-            st2 = _safe(o, "storage", None)
-            removed = st2 is not None and k not in st2
-        except Exception:
-            removed = False
-        if err and not removed:
-            rec["error"] = err
-        return removed
+    _remove_key = _remove_storage_key
 
     for r in backup_plan:
         rec = {"comp": r["comp"], "key": r["key"], "bytes": r["bytes"]}

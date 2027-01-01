@@ -79,7 +79,7 @@ The in-TD script:
    does not defer shader compilation, which still happens when the op cooks);
 5. with `--prune-backups`, removes storage keys matching the default backup regex only when the
    key name does not appear in any DAT text; legacy `--prune-regex` is now reference-checked too;
-6. saves to the new path (must be inside the loaded project folder; refuses to overwrite the
+6. saves to the new path (must be in the loaded project folder directory; refuses to overwrite the
    source `.toe`; verifies `project.save` returned true and the file changed);
 7. pulses `loadonstartpulse` and verifies live text/shader hashes match the originals.
 

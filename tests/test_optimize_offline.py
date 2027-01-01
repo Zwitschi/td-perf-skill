@@ -122,7 +122,7 @@ def build_tree(tmp):
     }))
     add(vc); c_apps_obj = None
     cs = attach(vc, FakeOp("/project1/comp_alpha/loader_a", "DAT", proj, language="python",
-                           text="def onCook():\n    return parent().fetch('poster_blob',None,search=False)\n"))
+                           text="def onCook():\n    return parent().fetch('poster_blob', b'', search=False)\ndef untouched(me):\n    return me.parent().fetch('other', None, search=False)\n"))
     add(cs); ops["/project1/comp_alpha"].children = [cs]
 
     # undernet comp with list + bytes
@@ -133,7 +133,7 @@ def build_tree(tmp):
     }))
     add(un)
     loader_b = attach(un, FakeOp("/project1/comp_beta/loader_b", "DAT", proj, language="python",
-                              text="def loader_b():\n    a=parent().fetch('artwork_blob',None,search=False)\n    b=parent().fetch('gallery_photos',None,search=False)[0]\n    return a,b\n"))
+                              text="from __future__ import annotations\ndef loader_b():\n    a=parent().fetch('artwork_blob',None,search=False)\n    b=parent().fetch('gallery_photos',None,search=False)[0]\n    return a,b\n"))
     add(loader_b)
 
     def op_fn(path):
@@ -210,12 +210,16 @@ def run():
         check(cps.get("/project1/comp_beta/loader_b", {}).get("patched") is True, "loader_b patched")
         txt = ops["/project1/comp_alpha/loader_a"].text
         check("_tdperf_fetch('poster_blob'" in txt, "fetch call rewritten")
+        check("me.parent().fetch('other'" in txt, "me.parent().fetch untouched")
         check("def _tdperf_fetch" in txt, "helper injected")
+        atlas_txt = ops["/project1/comp_beta/loader_b"].text
+        check(atlas_txt.splitlines()[0].startswith("from __future__"), "future import kept first")
+        check(atlas_txt.index("from __future__") < atlas_txt.index("def _tdperf_fetch"), "helper after future import")
 
         # fallback works for bytes and list
         ns = {"parent": lambda: ops["/project1/comp_alpha"], "project": proj}
         exec(compile(txt, "patched_loader_a", "exec"), ns)
-        check(ns["_tdperf_fetch"]("poster_blob") == data["png1"], "bytes fallback returns original blob")
+        check(ns["_tdperf_fetch"]("poster_blob", b"") == data["png1"], "fallback beats non-None default")
         ns2 = {"parent": lambda: ops["/project1/comp_beta"], "project": proj}
         exec(compile(ops["/project1/comp_beta/loader_b"].text, "patched_loader_b", "exec"), ns2)
         fp = ns2["_tdperf_fetch"]("gallery_photos")
@@ -232,7 +236,10 @@ def run():
         check(res["saved"].get("verified_changed") is True, "candidate changed on disk")
         outside = os.path.join(os.path.dirname(tmp), "outside_dir", "x.toe")
         bad = mod["optimize_project"](save_path=outside, min_text_bytes=1000000, map_bytes=100000)
-        check("error" in bad and "inside the loaded project folder" in bad["error"], "outside save path refused")
+        check("error" in bad and "loaded project folder" in bad["error"], "outside save path refused")
+        sub = os.path.join(tmp, "sub"); os.makedirs(sub, exist_ok=True)
+        bad2 = mod["optimize_project"](save_path=os.path.join(sub, "x.toe"), min_text_bytes=1000000, map_bytes=100000)
+        check("error" in bad2 and "loaded project folder" in bad2["error"], "subdir save path refused")
 
         if errors:
             print("FAIL:", errors)
